@@ -97,3 +97,13 @@ output "cloudwatch_application_log_group_name" {
   description = "CloudWatch Log Group reserved for future application logs."
   value       = module.cloudwatch.application_log_group_name
 }
+
+output "github_actions_role_name" {
+  description = "IAM role name for platform-demo GitHub Actions OIDC."
+  value       = module.github_actions_oidc.role_name
+}
+
+output "github_actions_role_arn" {
+  description = "IAM role ARN for platform-demo GitHub Actions OIDC."
+  value       = module.github_actions_oidc.role_arn
+}

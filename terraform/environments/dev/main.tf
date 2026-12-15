@@ -86,3 +86,16 @@ module "cloudwatch" {
     Component = "monitoring"
   }
 }
+
+module "github_actions_oidc" {
+  source = "../../modules/github-actions-oidc"
+
+  oidc_provider_arn   = var.github_oidc_provider_arn
+  role_name           = var.github_actions_role_name
+  github_oidc_subject = var.github_oidc_subject
+
+  tags = {
+    Component = "iam"
+    Purpose   = "github-actions-oidc"
+  }
+}

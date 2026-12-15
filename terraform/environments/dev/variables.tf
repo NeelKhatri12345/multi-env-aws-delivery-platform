@@ -40,6 +40,24 @@ variable "ecr_repository_name" {
   default     = "meadp/platform-demo-fastapi-app"
 }
 
+variable "github_oidc_provider_arn" {
+  description = "Existing GitHub Actions OIDC provider ARN."
+  type        = string
+  default     = "arn:aws:iam::476646938431:oidc-provider/token.actions.githubusercontent.com"
+}
+
+variable "github_actions_role_name" {
+  description = "IAM role for platform-demo GitHub Actions OIDC."
+  type        = string
+  default     = "meadp-github-actions-platform-demo"
+}
+
+variable "github_oidc_subject" {
+  description = "Immutable OIDC subject for platform-demo main branch."
+  type        = string
+  default     = "repo:NeelKhatri12345@167405386/platform-demo@1497451669:ref:refs/heads/main"
+}
+
 variable "application_log_group_name" {
   description = "CloudWatch Log Group for future application logs (destination only)."
   type        = string
