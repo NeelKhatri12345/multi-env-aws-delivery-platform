@@ -1,0 +1,52 @@
+variable "aws_region" {
+  description = "AWS region for the production environment."
+  type        = string
+  default     = "ap-south-1"
+}
+
+variable "name_prefix" {
+  description = "Resource naming prefix for production resources."
+  type        = string
+  default     = "meadp-prod"
+}
+
+variable "dev_state_bucket" {
+  description = "S3 bucket holding the development Terraform state (shared platform resources)."
+  type        = string
+  default     = "meadp-tfstate-a4a4257d"
+}
+
+variable "dev_state_key" {
+  description = "S3 object key for the development Terraform state."
+  type        = string
+  default     = "env/dev/terraform.tfstate"
+}
+
+variable "enable_compute" {
+  description = "Create the production EC2 instance. Keep false until ready to launch production compute."
+  type        = bool
+  default     = false
+}
+
+variable "ec2_instance_type" {
+  description = "Production EC2 instance type (used when enable_compute is true)."
+  type        = string
+  default     = "t3.small"
+}
+
+variable "ec2_root_volume_size" {
+  description = "Production EC2 root volume size in GiB (used when enable_compute is true)."
+  type        = number
+  default     = 30
+}
+
+variable "default_tags" {
+  description = "Default tags applied to all production resources via the AWS provider."
+  type        = map(string)
+  default = {
+    Project     = "multi-env-aws-delivery-platform"
+    ManagedBy   = "terraform"
+    Environment = "production"
+    Component   = "platform"
+  }
+}

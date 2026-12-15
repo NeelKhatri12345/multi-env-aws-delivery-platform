@@ -1,0 +1,13 @@
+warning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it
+ README.md                              |  20 [32m+[m[31m-[m
+ docs/architecture.md                   | 357 [32m+++++++++++++++++++++++++++++++++[m
+ docs/cost-and-cleanup.md               | 153 [32m++++++++++++++[m
+ docs/iam-design.md                     | 237 [32m++++++++++++++++++++++[m
+ docs/pipeline-design.md                | 225 [32m+++++++++++++++++++++[m
+ terraform/bootstrap/README.md          |  81 [32m++++++++[m
+ terraform/environments/dev/README.md   |   7 [32m+[m
+ terraform/environments/prod/README.md  |  16 [32m++[m
+ terraform/modules/ecr/README.md        |  13 [32m++[m
+ terraform/modules/iam/README.md        |   9 [32m+[m
+ terraform/modules/networking/README.md |  13 [32m++[m
+ 11 files changed, 1130 insertions(+), 1 deletion(-)

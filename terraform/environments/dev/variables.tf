@@ -1,0 +1,52 @@
+variable "aws_region" {
+  description = "AWS region for the development environment."
+  type        = string
+  default     = "ap-south-1"
+}
+
+variable "name_prefix" {
+  description = "Resource naming prefix for this environment."
+  type        = string
+  default     = "meadp-dev"
+}
+
+variable "vpc_cidr" {
+  description = "VPC CIDR block (shared platform network for v1)."
+  type        = string
+  default     = "10.0.0.0/16"
+}
+
+variable "public_subnet_cidrs" {
+  description = "Public subnet CIDRs; index 0 intended for development compute, index 1 for production compute."
+  type        = list(string)
+  default     = ["10.0.1.0/24", "10.0.2.0/24"]
+}
+
+variable "ec2_instance_type" {
+  description = "Development EC2 instance type (cost-conscious default)."
+  type        = string
+  default     = "t3.small"
+}
+
+variable "ec2_root_volume_size" {
+  description = "Development EC2 root volume size (GiB)."
+  type        = number
+  default     = 30
+}
+
+variable "ecr_repository_name" {
+  description = "Shared ECR repository name for application images (same digest promoted dev to prod)."
+  type        = string
+  default     = "meadp/platform-demo-fastapi-app"
+}
+
+variable "default_tags" {
+  description = "Default tags applied to all resources via the AWS provider."
+  type        = map(string)
+  default = {
+    Project     = "multi-env-aws-delivery-platform"
+    ManagedBy   = "terraform"
+    Environment = "dev"
+    Component   = "networking"
+  }
+}
