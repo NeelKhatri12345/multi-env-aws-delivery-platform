@@ -48,4 +48,13 @@ resource "aws_instance" "this" {
   tags = merge(var.tags, {
     Name = "${var.name_prefix}-ec2"
   })
+
+  lifecycle {
+    # Stopped instances may refresh associate_public_ip_address as false in AWS even when
+    # launched with a public IPv4, which would force replacement. Subnet map_public_ip_on_launch
+    # and launch-time association still allow a new auto-assigned public IP after start.
+    ignore_changes = [
+      associate_public_ip_address,
+    ]
+  }
 }

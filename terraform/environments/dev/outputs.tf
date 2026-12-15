@@ -82,3 +82,18 @@ output "dev_ec2_security_group_id" {
   description = "Development EC2 security group ID."
   value       = module.compute.security_group_id
 }
+
+output "cloudwatch_cpu_alarm_name" {
+  description = "Development EC2 high CPU CloudWatch alarm name."
+  value       = module.cloudwatch.cpu_alarm_name
+}
+
+output "cloudwatch_status_check_alarm_name" {
+  description = "Development EC2 status check CloudWatch alarm name."
+  value       = module.cloudwatch.status_check_alarm_name
+}
+
+output "cloudwatch_application_log_group_name" {
+  description = "CloudWatch Log Group reserved for future application logs."
+  value       = module.cloudwatch.application_log_group_name
+}

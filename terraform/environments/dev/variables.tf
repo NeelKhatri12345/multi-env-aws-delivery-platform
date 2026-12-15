@@ -40,6 +40,18 @@ variable "ecr_repository_name" {
   default     = "meadp/platform-demo-fastapi-app"
 }
 
+variable "application_log_group_name" {
+  description = "CloudWatch Log Group for future application logs (destination only)."
+  type        = string
+  default     = "/meadp/development/application"
+}
+
+variable "cloudwatch_log_retention_in_days" {
+  description = "Retention for the application log group."
+  type        = number
+  default     = 7
+}
+
 variable "default_tags" {
   description = "Default tags applied to all resources via the AWS provider."
   type        = map(string)

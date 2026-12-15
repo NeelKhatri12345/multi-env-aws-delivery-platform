@@ -62,8 +62,8 @@ module "compute" {
   name_prefix                 = var.name_prefix
   vpc_id                      = module.networking.vpc_id
   subnet_id                   = module.networking.public_subnet_ids[0]
-  root_volume_size = var.ec2_root_volume_size
-  instance_type = var.ec2_instance_type
+  root_volume_size            = var.ec2_root_volume_size
+  instance_type               = var.ec2_instance_type
   instance_profile_name       = module.iam.ec2_instance_profile_name
   associate_public_ip_address = true
 
@@ -71,5 +71,18 @@ module "compute" {
 
   tags = {
     Component = "compute"
+  }
+}
+
+module "cloudwatch" {
+  source = "../../modules/cloudwatch"
+
+  name_prefix                = var.name_prefix
+  ec2_instance_id            = module.compute.instance_id
+  application_log_group_name = var.application_log_group_name
+  log_retention_in_days      = var.cloudwatch_log_retention_in_days
+
+  tags = {
+    Component = "monitoring"
   }
 }

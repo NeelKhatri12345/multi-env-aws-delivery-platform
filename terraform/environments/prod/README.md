@@ -14,3 +14,7 @@ Ensure development state outputs exist (`terraform apply` in `terraform/environm
 ## Launch production EC2
 
 Set `enable_compute = true` in a `.tfvars` file or CLI when ready. Until then, only IAM is provisioned.
+
+## CloudWatch
+
+Add `module.cloudwatch` after production EC2 exists, passing `module.compute[0].instance_id` and a production log group name (for example `/meadp/production/application`). Do not create prod alarms before compute is enabled.
