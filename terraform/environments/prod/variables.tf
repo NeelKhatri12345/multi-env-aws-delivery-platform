@@ -23,9 +23,11 @@ variable "dev_state_key" {
 }
 
 variable "enable_compute" {
-  description = "Create the production EC2 instance. Keep false until ready to launch production compute."
+  # Production compute is intentionally enabled following the Phase 8A readiness
+  # review and Phase 8B monitoring/SSM deployment preparation.
+  description = "Create the production EC2 instance, CloudWatch monitoring, and production-scoped GitHub Actions SendCommand policy."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "ec2_instance_type" {
