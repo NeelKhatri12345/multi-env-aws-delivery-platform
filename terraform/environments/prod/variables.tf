@@ -40,6 +40,18 @@ variable "ec2_root_volume_size" {
   default     = 30
 }
 
+variable "application_log_group_name" {
+  description = "CloudWatch Log Group for production application logs (destination only, used when enable_compute is true)."
+  type        = string
+  default     = "/meadp/production/application"
+}
+
+variable "cloudwatch_log_retention_in_days" {
+  description = "Retention for the production application log group."
+  type        = number
+  default     = 7
+}
+
 variable "default_tags" {
   description = "Default tags applied to all production resources via the AWS provider."
   type        = map(string)

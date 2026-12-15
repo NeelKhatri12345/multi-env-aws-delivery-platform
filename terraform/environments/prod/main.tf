@@ -30,3 +30,19 @@ module "compute" {
     Environment = "production"
   }
 }
+
+# Monitoring only makes sense once the instance exists; created in the same apply as compute.
+module "cloudwatch" {
+  count  = var.enable_compute ? 1 : 0
+  source = "../../modules/cloudwatch"
+
+  name_prefix                = var.name_prefix
+  ec2_instance_id            = module.compute[0].instance_id
+  application_log_group_name = var.application_log_group_name
+  log_retention_in_days      = var.cloudwatch_log_retention_in_days
+
+  tags = {
+    Component   = "monitoring"
+    Environment = "production"
+  }
+}
