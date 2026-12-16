@@ -1,357 +1,358 @@
 # Multi-Environment AWS Delivery Platform — Architecture
 
-## Document status
+As-built architecture for the Terraform-managed AWS delivery platform: a single-account, single-region design that provisions Development and Production compute inside one shared VPC, and delivers a containerized FastAPI application through GitHub Actions, Amazon ECR, and AWS Systems Manager.
 
-| Item | Value |
-|------|--------|
-| Phase | 0 — Architecture and project planning |
-| Version | 1.0 (EC2 + Docker) |
-| Scope | Documentation only; no infrastructure code in this phase |
+This document describes what is **implemented today**. Items that are planned but not built are listed under [Future enhancements](#10-future-enhancements) and must not be treated as current behavior.
+
+Related documents: [pipeline-design.md](./pipeline-design.md) · [iam-design.md](./iam-design.md) · [cost-and-cleanup.md](./cost-and-cleanup.md)
 
 ---
 
-## Project overview
+## 1. Architecture overview
 
-The **Multi-Environment AWS Delivery Platform** is a Terraform-driven AWS infrastructure provisioning and application delivery system. It automates:
+### Purpose
 
-- **Infrastructure lifecycle** across development and production (VPC, compute, IAM, registries, state, observability).
-- **Application delivery** for containerized workloads deployed to EC2 via Docker, without requiring application teams to author Terraform.
+The platform provides:
 
-**Technology stack:** AWS, Terraform, GitHub Actions, Docker, Linux, Bash, AWS IAM and OIDC, Amazon EC2, Amazon ECR, AWS Systems Manager (SSM), Amazon S3, Amazon CloudWatch, Checkov, Trivy, Gitleaks.
+- Reproducible AWS infrastructure for Development and Production via Terraform.
+- SSH-free instance management and container deployment via AWS Systems Manager.
+- Automated Development deployment and digest-checked, manually triggered Production promotion for a sample FastAPI application.
+
+### Two-repository model
+
+| Repository | Responsibility |
+|---|---|
+| **`multi-env-aws-delivery-platform`** (this repo) | Terraform roots and modules, SSM Command documents, IAM (including GitHub OIDC role and environment-scoped policies), CloudWatch foundations, and infrastructure documentation |
+| **[`platform-demo`](https://github.com/NeelKhatri12345/platform-demo)** | FastAPI application, tests, Dockerfile, and the active GitHub Actions workflows that build, publish, deploy to Development, and promote to Production |
+
+The application repository does **not** call a reusable workflow from this repository. Its workflows are self-contained: they authenticate to AWS with OIDC and invoke the SSM documents defined here.
+
+Infrastructure GitHub Actions workflows in this repository (under `.github/workflows/`) are **empty placeholders** and are not operational. Deployment scripts under `scripts/deployment/` are likewise empty placeholders; the live deployment logic lives inside the Terraform-managed SSM documents.
+
+### Account and region
+
+| Dimension | As built |
+|---|---|
+| AWS accounts | Single account |
+| Region | Single region (`ap-south-1`) |
+| Network | One shared VPC; Development and Production are separate compute environments (separate public subnets and EC2 instances), not separate VPCs |
+
+### Implemented vs not implemented
+
+| Area | Status |
+|---|---|
+| Shared VPC, public subnets, IGW, public routing | Implemented |
+| Development and Production EC2 + Docker | Implemented |
+| Environment-specific EC2 IAM roles/instance profiles | Implemented |
+| Shared ECR (immutable tags, scan on push) | Implemented |
+| S3 remote state with native lock files | Implemented |
+| GitHub Actions OIDC role + scoped policies | Implemented |
+| SSM deployment documents with health check and rollback | Implemented |
+| CloudWatch EC2 alarms + reserved application log groups | Implemented |
+| Application CI/CD in `platform-demo` (tests, build, ECR push, SSM deploy) | Implemented |
+| Manual Production promotion with digest verification | Implemented |
+| Infrastructure CI/CD in this repository | **Not implemented** (empty workflow placeholders) |
+| Reusable application workflow hosted here | **Not implemented** |
+| Automated Terraform drift detection | **Not implemented** |
+| Gitleaks / Trivy / Checkov in active pipelines | **Not implemented** |
+| CloudWatch Agent / application log shipping | **Not implemented** |
+| NAT Gateway, private subnets, load balancers, HA, auto scaling | **Not implemented** |
 
 ---
 
-## Problem statement
-
-Teams operating multiple environments often face:
-
-| Challenge | How this platform addresses it |
-|-----------|----------------------------------|
-| Duplicated or divergent infra definitions | Centralized Terraform modules and environment configs in the platform repository |
-| Unsafe or opaque production changes | Separate pipelines, PR-based Terraform plan, production approval gates |
-| Application teams owning cloud primitives | Two-repo model: platform owns infra; apps consume reusable deployment workflows |
-| Weak supply-chain controls | Checkov (IaC), Gitleaks (secrets), Trivy (images) in the appropriate pipelines |
-| Inconsistent dev/prod promotion | Same verified image digest promoted to production after health checks |
-
-Version 1 intentionally limits scope to **Docker on EC2** in a **single AWS region**, with clear extension points for RDS, Lambda, ECS, and EKS later.
-
----
-
-## Two-repository architecture
+## 2. High-level architecture diagram
 
 ```mermaid
 flowchart TB
-  subgraph repo1["Repository 1: multi-env-aws-delivery-platform"]
-    TF[Terraform modules and env configs]
-    INFRA_CI[Infrastructure CI/CD workflows]
-    APP_WF[Reusable application deployment workflows]
-    IAM_CFG[IAM and OIDC configuration]
-    SCRIPTS[SSM deploy, health-check, rollback scripts]
-    DOCS[Architecture and implementation docs]
+  TF["Terraform operator / workstation\nlocal plan and apply only"]
+
+  subgraph github["GitHub"]
+    GH["GitHub Actions\nplatform-demo application workflows"]
   end
 
-  subgraph repo2["Repository 2: platform-demo-fastapi-app (future)"]
-    APP[FastAPI application source]
-    TESTS[Unit tests and Dockerfile]
-    PLAT_CFG[Platform configuration file]
-    APP_CI[Thin GitHub Actions workflow]
-  end
+  subgraph aws["AWS account — single region"]
+    STS["AWS STS\nAssumeRoleWithWebIdentity"]
+    GHROLE["GitHub Actions IAM role\npermissions attached to this role"]
+    ECR["Shared ECR repository\nimmutable tags · scan on push"]
+    S3["S3 Terraform remote state\nversioned · encrypted · native S3 lock files"]
+    SSM["AWS Systems Manager\nSendCommand + deploy documents"]
 
-  PE[Platform Engineering / DevOps team] --> repo1
-  AD[Application developers] --> repo2
-  APP_CI -->|calls reusable workflow| APP_WF
-  INFRA_CI --> AWS[(AWS account)]
-  APP_WF --> AWS
-```
+    subgraph cw["CloudWatch"]
+      ALARMS["Metric alarms\nCPUUtilization · StatusCheckFailed"]
+      LOGS["Reserved application log groups\nno CloudWatch Agent / no log ingestion configured"]
+    end
 
-### Repository 1: `multi-env-aws-delivery-platform`
+    DEVROLE["Development EC2 instance profile\nSSM core + scoped ECR pull"]
+    PRODROLE["Production EC2 instance profile\nSSM core + scoped ECR pull"]
 
-Maintained by **Platform Engineering / DevOps**. Contains Terraform, infrastructure and reusable application delivery automation, IAM/OIDC, operational scripts, and documentation.
+    subgraph vpc["Shared VPC"]
+      IGW["Internet Gateway"]
+      RT["Public route table\nassociated with both public subnets\ndefault route 0.0.0.0/0 → IGW"]
 
-### Repository 2: `platform-demo-fastapi-app` (planned)
-
-Maintained by **application developers**. Contains the sample FastAPI app, tests, Dockerfile, platform config, and a minimal workflow that invokes Repository 1’s reusable application deployment workflow.
-
-**Principle:** Application repositories do not contain Terraform for shared platform infrastructure.
-
----
-
-## Responsibilities
-
-| Area | Platform team | Application developers |
-|------|---------------|------------------------|
-| VPC, subnets, IGW, security groups | Define and operate via Terraform | Consume; no direct changes |
-| EC2 hosts (dev/prod) | Provision and patch baselines | Deploy containers only |
-| ECR repositories | Create and lifecycle policies | Push images via CI (scoped IAM) |
-| IAM roles and OIDC | Design and implement | Use provided workflow inputs only |
-| Terraform state (S3 + locking) | Bucket, keys, backend config | N/A |
-| Infrastructure pipeline | Own workflow and approvals | N/A |
-| Application pipeline template | Own reusable workflow | Own app repo workflow that calls it |
-| SSM deployment scripts | Author and version | Trigger via CI parameters |
-| Health checks and rollback | Provide scripts and contracts | Configure app-specific probes in platform config |
-| Application code and tests | Demo app optional | Own |
-| Docker image contents | Baseline image hardening guidance | Own Dockerfile |
-
----
-
-## AWS infrastructure architecture (Version 1)
-
-Version 1 deploys **Docker containers on dedicated EC2 instances** per environment. The following AWS services are in scope; **RDS, Lambda, ECS, EKS, NAT Gateways, and Application Load Balancers are explicitly out of scope** for Version 1.
-
-### Logical components
-
-| Component | Purpose |
-|-----------|---------|
-| VPC | Isolated network for platform workloads |
-| Subnets | Segregate development and production compute (minimum one subnet per environment; may share VPC) |
-| Internet Gateway | Outbound access for image pulls and SSM/agent connectivity without NAT Gateway cost in v1 |
-| Security groups | Least-privilege ingress (e.g. app port from approved CIDRs); egress for ECR, SSM, and updates |
-| EC2 (development) | Docker host for non-production deployments |
-| EC2 (production) | Docker host for production deployments |
-| IAM roles | EC2 instance profiles, GitHub OIDC roles for infra and app pipelines |
-| ECR | Container image registry (per-environment or shared repos with tagging policy — see assumptions) |
-| S3 | Terraform remote state bucket with per-environment state keys |
-| Systems Manager | Run deployment, health-check, and rollback documents/scripts on instances without SSH |
-| CloudWatch | Logs and metrics for instances and deployment operations |
-
-### High-level network and runtime view
-
-```mermaid
-flowchart LR
-  subgraph internet["Internet"]
-    GH[GitHub Actions]
-    ECR_EP[ECR]
-  end
-
-  subgraph aws["Single AWS Region"]
-    subgraph vpc["VPC"]
-      IGW[Internet Gateway]
-      subgraph dev["Development subnet"]
-        EC2_DEV[EC2 + Docker]
+      subgraph devnet["Development public subnet — AZ A"]
+        DEVASSOC["Route-table association"]
+        DEV["Development EC2 + Docker\napp bound to 127.0.0.1:8000\nSG: egress only · no inbound · no SSH"]
       end
-      subgraph prod["Production subnet"]
-        EC2_PROD[EC2 + Docker]
+
+      subgraph prodnet["Production public subnet — AZ B"]
+        PRODASSOC["Route-table association"]
+        PROD["Production EC2 + Docker\napp bound to 127.0.0.1:8000\nSG: egress only · no inbound · no SSH"]
       end
     end
-    S3[(S3 state bucket)]
-    SSM[Systems Manager]
-    CW[CloudWatch]
   end
 
-  GH -->|OIDC| IAM[IAM roles]
-  IAM --> S3
-  IAM --> ECR_EP
-  IAM --> SSM
-  SSM --> EC2_DEV
-  SSM --> EC2_PROD
-  EC2_DEV --> ECR_EP
-  EC2_PROD --> ECR_EP
-  EC2_DEV --> CW
-  EC2_PROD --> CW
-  dev --- IGW
-  prod --- IGW
+  TF -->|"state read/write + lock"| S3
+
+  GH --> STS
+  STS -->|"issues temporary credentials for"| GHROLE
+  GHROLE -->|"ECR image publish"| ECR
+  GHROLE -->|"ssm:SendCommand"| SSM
+  SSM --> DEV
+  SSM --> PROD
+
+  DEVROLE --> DEV
+  PRODROLE --> PROD
+  DEV -->|"ecr pull via instance role"| ECR
+  PROD -->|"ecr pull via instance role"| ECR
+
+  DEV -->|"standard EC2 metrics"| ALARMS
+  PROD -->|"standard EC2 metrics"| ALARMS
+
+  RT --> IGW
+  RT -.-> DEVASSOC
+  RT -.-> PRODASSOC
 ```
 
-**Design note (Version 1):** Instances are placed in **public subnets** with controlled security groups and **no NAT Gateway**, to reduce cost while still allowing ECR pulls and SSM registration. Hardening (no unnecessary open ports, IMDSv2, minimal IAM on instances) is required. Private subnets plus VPC endpoints can be a future enhancement if compliance demands it.
+**Network and exposure notes (verified against Terraform and the SSM documents):**
 
-### Environment separation
-
-| Dimension | Development | Production |
-|-----------|-------------|------------|
-| Terraform state key | Distinct key under shared state bucket | Distinct key under shared state bucket |
-| EC2 instance | Dedicated dev instance | Dedicated prod instance |
-| Deploy trigger | Automatic after successful app pipeline on default branch (configurable) | Manual approval gate; same image digest as validated in dev |
-| Configuration | Environment-specific Terraform variables and platform config | Stricter security groups and approval requirements |
-
-State locking uses **S3 native locking** with `use_lockfile = true` (no DynamoDB lock table in Version 1 unless requirements change).
+- Development and Production share **one VPC**. They use **separate public subnets in different Availability Zones** and **separate EC2 instances**.
+- There is **no NAT Gateway**. Outbound traffic uses the Internet Gateway via the public route table.
+- Instance security groups define **egress only**. There are **no inbound rules**, including **no SSH**.
+- The application container is bound to **loopback on the host** (`127.0.0.1:8000:8000`). Health checks run locally on the instance (`http://127.0.0.1:8000/health`). The application is **not** published as an internet-facing service through a security-group ingress rule or load balancer.
+- Instances receive a public IPv4 for outbound connectivity and SSM agent reachability; that does not imply public application exposure.
 
 ---
 
-## CI/CD architecture overview
+## 3. Infrastructure components
 
-Two **independent** pipelines avoid cross-execution of unrelated steps (no Terraform in the app repo workflow beyond what the reusable workflow needs indirectly; no app builds in the infrastructure repository).
+### VPC, subnets, and routing
+
+Owned by the **Development Terraform root** (shared networking module).
+
+| Resource | Behavior |
+|---|---|
+| VPC | Single VPC (default CIDR `10.0.0.0/16`) with DNS hostnames and DNS support enabled |
+| Public subnets | Two public subnets in the first two available AZs (defaults `10.0.1.0/24` Development, `10.0.2.0/24` Production); `map_public_ip_on_launch` enabled |
+| Internet Gateway | Attached to the VPC |
+| Route table | One public route table with `0.0.0.0/0 → IGW`, associated to both public subnets |
+| Private subnets / NAT / VPC endpoints | Not provisioned |
+
+### EC2 compute
+
+| Environment | Placement | Notable settings |
+|---|---|---|
+| Development | Public subnet index 0 | Encrypted gp3 root volume; IMDSv2 required (`http_tokens = required`); detailed monitoring off |
+| Production | Public subnet index 1 (from Development remote state) | Same compute module defaults; creation is gated by `enable_compute` (default `true`) |
+
+Each environment has its own security group with **no ingress rules** and unrestricted egress for SSM, ECR, and package repositories.
+
+### Docker runtime
+
+Instance `user_data` (Amazon Linux 2023) installs and starts Docker and ensures the Amazon SSM Agent is enabled and running. It does **not** pull or start the application image — that is performed later by the SSM deployment document.
+
+### IAM and instance profiles
+
+| Principal | Owner | Purpose |
+|---|---|---|
+| Development EC2 instance role + profile | Development root | `AmazonSSMManagedInstanceCore` + pull-only ECR permissions scoped to the shared repository |
+| Production EC2 instance role + profile | Production root | Same pattern, Production-scoped naming |
+| GitHub Actions OIDC role | Development root | Trust policy for the `platform-demo` repository subject via an existing GitHub OIDC provider (provider is referenced, not created by this stack) |
+
+GitHub Actions permissions (ECR push; Development/Production `ssm:SendCommand` scoped to the relevant document and instance) are attached as inline role policies. Production’s SendCommand policy is created only when Production compute is enabled, and attaches to the shared GitHub Actions role name exported from Development remote state.
+
+### Amazon ECR
+
+One **shared** repository owned by the Development root:
+
+- Image tag mutability: **IMMUTABLE**
+- Scan on push: enabled
+- Encryption: AES256
+- Lifecycle policy: expires **untagged** images after a retention window; tagged images are not auto-expired (so the same digest can be promoted)
+
+### AWS Systems Manager
+
+- Instances are managed without SSH (SSM Agent + instance profile).
+- Deployment is performed by environment-specific SSM **Command** documents that accept a 40-character hex `ImageTag`, pull from ECR, replace the container, health-check, and roll back on failure.
+- Document names (as defined in Terraform): Development `meadp-deploy-platform-demo`; Production `meadp-deploy-platform-demo-prod`.
+
+### S3 remote state and locking
+
+- A one-time **bootstrap** root creates the state bucket (versioning, SSE-S3 AES256, full public-access block, BucketOwnerEnforced, TLS-only bucket policy, `prevent_destroy`).
+- Environment backends use separate object keys (`env/dev/terraform.tfstate`, `env/prod/terraform.tfstate`) with `encrypt = true` and **`use_lockfile = true`** (native S3 locking; no DynamoDB lock table).
+
+### CloudWatch monitoring
+
+Per environment (when compute exists):
+
+- Metric alarm: EC2 `CPUUtilization` above threshold (default 80%), 2 × 300s average, `treat_missing_data = notBreaching`
+- Metric alarm: EC2 `StatusCheckFailed` ≥ 1, 2 × 300s maximum, `treat_missing_data = notBreaching`
+- Log group reserved for application logs (default retention 7 days)
+
+CloudWatch Agent installation and application log shipping are **not** configured. The log groups are destinations only.
+
+---
+
+## 4. Terraform architecture
+
+```
+terraform/
+├── bootstrap/                 # One-time S3 state bucket
+├── modules/
+│   ├── networking/
+│   ├── compute/
+│   ├── iam/
+│   ├── ecr/
+│   ├── cloudwatch/
+│   └── github-actions-oidc/
+└── environments/
+    ├── dev/                   # Shared networking/ECR/OIDC + Development resources
+    └── prod/                  # Production resources; reads shared outputs from Dev state
+```
+
+### Roots and ownership
+
+| Root | Owns | Consumes |
+|---|---|---|
+| **`terraform/bootstrap/`** | S3 state bucket and its hardening | — |
+| **`terraform/environments/dev/`** | Shared VPC/subnets/IGW/routing; shared ECR; GitHub Actions OIDC role; Development IAM/compute/CloudWatch; Development SSM deploy document; GitHub ECR-push and Development SSM policies | — |
+| **`terraform/environments/prod/`** | Production IAM/compute/CloudWatch (compute gated by `enable_compute`); Production SSM deploy document; Production-scoped GitHub SSM policy | VPC, Production subnet, ECR details, and GitHub Actions role name from Development remote state |
+
+Development does **not** manage the Production EC2 IAM role. Production does **not** manage shared networking, ECR, or the GitHub OIDC role.
+
+### State and locking
+
+| Concern | Implementation |
+|---|---|
+| Backend | S3 |
+| Dev state key | `env/dev/terraform.tfstate` |
+| Prod state key | `env/prod/terraform.tfstate` |
+| Locking | Native S3 lock files (`use_lockfile = true`) |
+| Cross-root sharing | Production `terraform_remote_state` against the Development state |
+
+Terraform modules under `terraform/modules/` are reusable building blocks; environment roots compose them and hold environment-specific documents and IAM policies.
+
+---
+
+## 5. Application delivery architecture
+
+Application delivery is implemented entirely in the **`platform-demo`** repository. Production promotion is a **separate manually triggered workflow** — not an automatic stage of the CI workflow.
 
 ```mermaid
-flowchart TB
-  subgraph infra_pipe["Infrastructure pipeline — Repository 1 only"]
-    I1[fmt / validate] --> I2[Checkov]
-    I2 --> I3[Plan on PR]
-    I3 --> I4[Human review]
-    I4 --> I5[Apply on merge]
-    I5 --> I6[Production approval if prod path]
-  end
+flowchart TD
+  A["Push or pull request to main\nin platform-demo"] --> B["Python unit tests"]
+  B --> C["Docker build"]
+  C --> D["Docker smoke test\nlocal /health check"]
 
-  subgraph app_pipe["Application pipeline — App repo + reusable workflow from Repository 1"]
-    A1[Checkout / test] --> A2[Gitleaks]
-    A2 --> A3[Docker build]
-    A3 --> A4[Trivy]
-    A4 --> A5[OIDC → ECR push]
-    A5 --> A6[SSM deploy dev]
-    A6 --> A7[Health check]
-    A7 --> A8[Promote digest → prod approval]
-    A8 --> A9[SSM deploy prod]
-  end
+  D -->|pull request only| E["Stop after CI"]
+  D -->|push to main| F["GitHub Actions assumes\nAWS role via OIDC"]
 
-  infra_pipe --> AWS_INFRA[(VPC, EC2, IAM, ECR, S3, SSM)]
-  app_pipe --> AWS_APP[(ECR images, SSM on EC2)]
+  F --> G["Push image to ECR\ntagged with full commit SHA"]
+  G --> H["Automatic Development deploy\nSSM SendCommand"]
+  H --> I["Poll SSM invocation\nand verify health via deploy document"]
+
+  J["Manual workflow_dispatch\nPromote to Production"] --> K["Validate image tag\nand expected digest inputs"]
+  K --> L["Compare operator-provided\nexpected digest to actual ECR digest"]
+  L -->|mismatch| M["Fail — no deploy"]
+  L -->|match| N["SSM SendCommand\nto Production document"]
+  N --> O["Poll SSM invocation\nand verify health via deploy document"]
 ```
 
-Detailed stage definitions: [pipeline-design.md](./pipeline-design.md).
+### Lifecycle details (verified against `platform-demo` workflows)
+
+| Stage | Trigger | Behavior |
+|---|---|---|
+| Test + Docker smoke | Push or PR to `main` | Install dependencies, run `pytest`, build image, run container, poll `/health` |
+| Publish to ECR | Push to `main` only | OIDC → assume AWS role → build/push image tagged with the full Git commit SHA |
+| Deploy Development | Push to `main` only (after publish) | `ssm:SendCommand` against the Development deploy document; workflow polls invocation status |
+| Promote Production | **Manual** `workflow_dispatch` only | Operator supplies image tag + expected `sha256:…` digest; workflow verifies ECR digest, then deploys only on match |
+
+The promotion workflow verifies that the **operator-provided expected digest** matches the **actual ECR digest** for the supplied tag. It supports promoting the same artifact validated in Development, but it does **not** independently inspect Development deployment history.
+
+No Gitleaks, Trivy, or Checkov steps are present in the active application workflows.
 
 ---
 
-## OIDC authentication
+## 6. Deployment and rollback mechanism
 
-GitHub Actions authenticates to AWS using **OpenID Connect** (no long-lived access keys in repositories).
+Both environments use the same operational pattern, encoded in their respective SSM Command documents.
 
-| Consumer | Typical AWS principal | Purpose |
-|----------|----------------------|---------|
-| Infrastructure workflow | IAM role (infra) | `terraform plan` / `apply`, state access, read-only vs write scoped by branch/environment |
-| Application reusable workflow | IAM role (app) | ECR push, SSM send command / association, read deployment parameters |
+### Deploy sequence
 
-Trust policies bind roles to:
+1. **Reconcile** interrupted prior state (current/previous container name combinations) using existence, running state, and HTTP health checks before mutating further.
+2. **Authenticate to ECR** and **`docker pull`** the target image **before** replacing the running container.
+3. If a current container exists, rename it to a previous name and stop it.
+4. Start the new container (`--restart unless-stopped`, loopback publish `127.0.0.1:8000:8000`, `APP_VERSION` set to the image tag).
+5. Poll `http://127.0.0.1:8000/health` (fixed attempt/sleep budget).
+6. On success, remove the previous container.
+7. On failure after replacement has started, remove the failed candidate, restore the previous container name, restart it, re-run the health check, and exit non-zero.
 
-- GitHub repository identity (`repo:org/multi-env-aws-delivery-platform` vs `repo:org/platform-demo-fastapi-app`).
-- Optional claims: environment (`environment:production`), ref patterns for default branch and tags.
+### Rollback testing status
 
-Session naming, audience (`sts.amazonaws.com`), and permission boundaries are defined in [iam-design.md](./iam-design.md).
-
----
-
-## IAM responsibilities (summary)
-
-IAM is the **control plane** between GitHub and AWS:
-
-- **OIDC provider** for GitHub in the AWS account.
-- **Pipeline roles** with least privilege for Terraform state, EC2/SSM/ECR operations.
-- **EC2 instance profiles** for SSM connectivity, ECR pull, and CloudWatch agent.
-
-Full role matrix and trust relationships: [iam-design.md](./iam-design.md). **Final IAM policy JSON is not part of Phase 0.**
+| Environment | Rollback path exercised |
+|---|---|
+| Development | Deliberately tested with a disposable unhealthy image; previous healthy container was restored |
+| Production | Rollback path exists in the document, but **has not been tested** |
 
 ---
 
-## Terraform remote state management
+## 7. Security boundaries
 
-| Aspect | Approach |
-|--------|----------|
-| Backend | S3 bucket (provisioned once; may be bootstrap stack or manual bootstrap — see assumptions) |
-| State files | Separate object keys for development and production (e.g. `env/dev/terraform.tfstate`, `env/prod/terraform.tfstate`) |
-| Locking | S3 native lock files (`use_lockfile = true`) |
-| Access | Infrastructure OIDC role with key-prefix scoped permissions; no application pipeline write access to state |
-| Secrets | No secrets in state; sensitive values via SSM Parameter Store or secrets manager in later phases if needed |
-
-Drift detection strategy: scheduled or PR-triggered `terraform plan` in the infrastructure pipeline; alarm on non-empty plan in production (workflow design in Phase 1).
-
----
-
-## Deployment and rollback
-
-### Deployment flow (applications)
-
-1. CI builds and scans image; pushes to ECR with immutable digest.
-2. Reusable workflow invokes **SSM-based deployment** on the target EC2 instance (stop/remove old container, pull by digest, run new container with env from platform config / SSM).
-3. **Health-check script** validates HTTP or process checks defined per application.
-4. Production uses the **same digest** validated in development after approval.
-
-### Rollback
-
-- **Application rollback:** Redeploy previous known-good image digest via the same SSM path; workflow may support `rollback_to_digest` input.
-- **Infrastructure rollback:** Revert Terraform commit and re-apply after plan review; for emergencies, manual state intervention is documented as break-glass (Phase 1 runbooks).
-
-Platform-owned scripts in Repository 1 define the operational contract; application repos supply health-check endpoints and metadata via the platform configuration file.
+| Control | As built |
+|---|---|
+| GitHub → AWS auth | OIDC (`AssumeRoleWithWebIdentity`); short-lived credentials; no long-lived access keys in repositories |
+| IAM least privilege | EC2 roles: SSM core + ECR pull scoped to the shared repo ARN; GitHub role: ECR push to that repo + SendCommand scoped to deploy document and target instance |
+| Remote access | SSM only; no SSH keys; security groups have **no inbound rules** |
+| Instance metadata | IMDSv2 required |
+| Disk encryption | EC2 root volumes encrypted (gp3) |
+| State protection | S3 versioning, SSE-S3, public access blocked, TLS-only policy, native lock files |
+| Image integrity | Immutable ECR tags; Production promotion compares expected vs actual digest before deploy |
 
 ---
 
-## Monitoring and drift detection
+## 8. Monitoring and observability
 
-| Signal | Mechanism |
-|--------|-----------|
-| Instance and Docker health | CloudWatch metrics/alarms; deployment health-check script |
-| Logs | CloudWatch Logs from application container and SSM command output |
-| Infrastructure drift | Terraform plan on PR and post-merge; optional scheduled plan job |
-| Security posture | Checkov on infra PRs; Trivy on images; Gitleaks on app repos |
-| Deployment audit | GitHub Actions run history + CloudTrail for AWS API calls via OIDC roles |
-
----
-
-## Cost considerations
-
-Chargeable resources and idle cleanup are documented in [cost-and-cleanup.md](./cost-and-cleanup.md). Version 1 avoids NAT Gateways and managed Kubernetes to keep baseline cost predictable.
+| Signal | Status |
+|---|---|
+| EC2 CPU utilization alarm | Configured per environment with compute |
+| EC2 status-check failed alarm | Configured per environment with compute |
+| Application log groups | Created per environment (destination reserved) |
+| CloudWatch Agent / log shipping | **Not configured** — application logs are not shipped to CloudWatch today |
+| SSM command output | Available through SSM invocation results used by GitHub Actions waiters |
 
 ---
 
-## Future enhancements
+## 9. Design decisions and trade-offs
 
-| Enhancement | Rationale |
-|-------------|-----------|
-| RDS | Stateful workloads; requires backup and network isolation design |
-| Lambda | Event-driven and API fragments without persistent EC2 |
-| ECS / EKS | Container orchestration at scale; replaces single-host Docker |
-| Private subnets + VPC endpoints | Stronger network isolation without public instance IPs |
-| Application Load Balancer | Multiple instances and TLS termination |
-| Multi-region | DR and latency; duplicates state and pipeline complexity |
-| DynamoDB state locking | Alternative if S3 lockfile constraints appear in org policy |
-
----
-
-## Developer-to-platform interaction
-
-```mermaid
-sequenceDiagram
-  participant Dev as Application developer
-  participant AppRepo as platform-demo-fastapi-app
-  participant GH as GitHub Actions
-  participant PlatWF as Reusable workflow (Repo 1)
-  participant AWS as AWS (ECR, SSM, EC2)
-  participant PlatTeam as Platform team
-
-  Dev->>AppRepo: Push code / open PR
-  AppRepo->>GH: App CI (tests, Gitleaks, build, Trivy)
-  GH->>PlatWF: workflow_call on success
-  PlatWF->>AWS: OIDC → push image, SSM deploy dev
-  AWS-->>PlatWF: Health check result
-  Dev->>GH: Request prod promotion (approval)
-  PlatWF->>AWS: SSM deploy prod (same digest)
-
-  PlatTeam->>PlatRepo: Terraform PR (infra changes)
-  Note over PlatRepo,AWS: Infrastructure pipeline only in Repo 1
-```
+| Decision | Rationale | Trade-off |
+|---|---|---|
+| EC2 + Docker instead of ECS/EKS | Keeps Version 1 small, inspectable, and low-cost while still exercising real deploy/rollback mechanics | No orchestrator features (service discovery, rolling multi-task updates, managed scheduling) |
+| Shared VPC with environment-specific public subnets | Clear environment separation without duplicating networking or paying for a second VPC | Blast-radius sharing at the VPC layer; subnet/IAM/instance isolation must be maintained carefully |
+| No NAT Gateway | Avoids a major idle cost driver while still allowing ECR pulls and SSM connectivity via public subnets + IGW | Instances have public IPs; stronger isolation would need private subnets + endpoints later |
+| SSM instead of SSH | Removes inbound management ports and key distribution; fits IAM-audited operations | Operators must use SSM Session Manager / Run Command rather than classic SSH workflows |
+| One shared ECR repo with immutable tags | Same artifact moves Development → Production by tag/digest; no rebuild on promote | Repository access policies must remain carefully scoped |
+| Operator-supplied digest verification on promote | Prevents deploying a different artifact than intended if a tag were ever wrong or confused | Relies on the operator providing the correct expected digest; does not auto-query Development deploy history |
 
 ---
 
-## Repository structure (planned)
+## 10. Future enhancements
 
-Phase 0 does not mandate final folder layout; Phase 1 implementation is expected to align with:
+The following are **not implemented** and are called out so they are not mistaken for current architecture:
 
-```
-multi-env-aws-delivery-platform/
-├── docs/                    # Architecture and runbooks (this phase)
-├── terraform/
-│   ├── modules/
-│   └── environments/
-│       ├── dev/
-│       └── prod/
-├── .github/workflows/       # Infrastructure + reusable app workflows
-└── scripts/                 # SSM deployment, health, rollback
-```
-
-The current repository contains foundational `.gitignore` and `README.md`; expanding `README.md` with links to `docs/` is recommended in Phase 1.
-
----
-
-## Assumptions and open decisions
-
-See final project report for a consolidated list. Key items:
-
-- ECR layout: one repository per app vs per environment prefix.
-- Whether development EC2 is stopped on a schedule when idle.
-- Bootstrap of the S3 state bucket (manual vs one-time Terraform bootstrap).
-- Exact GitHub environments and protection rules for production approvals.
-
----
-
-## Related documents
-
-- [Pipeline design](./pipeline-design.md)
-- [IAM design](./iam-design.md)
-- [Cost and cleanup](./cost-and-cleanup.md)
+- Automated Terraform drift detection (scheduled or post-merge non-empty plan checks).
+- Working Terraform CI/CD workflows in this repository (`fmt` / `validate` / `plan` / `apply` automation).
+- CloudWatch Agent installation and application log shipping into the reserved log groups.
+- Private subnets and VPC endpoints (stronger network isolation without public instance addressing).
+- Load balancing, multi-instance high availability, and auto scaling.
+- Container orchestration with ECS or EKS.
+- Integrating Gitleaks, Trivy, and Checkov into active pipelines.
+- Deliberate Production rollback validation (currently proven in Development only).

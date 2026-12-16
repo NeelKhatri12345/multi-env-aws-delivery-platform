@@ -1,149 +1,142 @@
 # Cost and Cleanup Strategy
 
-## Purpose
+Practical cost drivers and safe idle/teardown guidance for the Multi-Environment AWS Delivery Platform as built.
 
-This document lists **potentially chargeable AWS resources** for Version 1 of the Multi-Environment AWS Delivery Platform, identifies what can be **stopped or destroyed when idle**, and outlines an **infrastructure cleanup strategy** suitable for development sandboxes and demo environments.
-
-Version 1 deliberately excludes **NAT Gateways**, **RDS**, **ECS/EKS**, and **Application Load Balancers** to keep recurring costs lower and operations simpler.
+Related documents: [architecture.md](./architecture.md) · [pipeline-design.md](./pipeline-design.md)
 
 ---
 
 ## Cost philosophy
 
 | Principle | Rationale |
-|-----------|-----------|
-| Pay for running compute | EC2 is the primary variable cost driver |
-| Avoid idle networking charges | No NAT Gateway in v1 |
-| Right-size dev | Smaller instance types and optional stop schedules in dev |
-| Retain state and images selectively | S3 state and ECR images have storage cost but enable fast restore |
-| Document teardown | Prevent orphaned resources after experiments |
+|---|---|
+| Compute is the main variable cost | Development and Production EC2 instances dominate when running |
+| Avoid idle networking charges | No NAT Gateway, load balancer, or managed Kubernetes control plane |
+| Stopping ≠ free | Stopping EC2 stops instance-hours; **attached EBS volumes still bill** |
+| Prefer pause over destroy for demos | Destroying Terraform-managed resources is not routine cleanup |
+| State and images are cheap but real | S3 state and ECR storage persist after compute stops |
+
+This document does **not** publish currency estimates; AWS pricing varies by region and time. Use Cost Explorer with project tags for actual spend.
 
 ---
 
-## Potentially chargeable AWS resources (Version 1)
+## Potentially chargeable resources (as built)
 
-| Resource | Billing model | Typical cost driver |
-|----------|---------------|---------------------|
-| EC2 (development) | Per second when **running** | Instance type, hours online, attached EBS |
-| EC2 (production) | Per second when **running** | Uptime SLA; larger instance if required |
-| EBS volumes | Per GB-month | Size and type (gp3); attached to EC2 |
-| Elastic IP | Free when associated to running instance; charge if **unassociated** | Orphaned EIPs after teardown |
-| VPC, subnets, IGW, security groups | No direct hourly charge | Data processing via IGW (egress) |
-| ECR | Storage per GB-month; data transfer | Number and size of images; lifecycle policies |
-| S3 (Terraform state) | Storage + requests | State file size; plan/apply frequency |
-| S3 data transfer | Egress beyond free tier | Rare for small state files |
-| CloudWatch Logs | Ingestion and storage | Log verbosity and retention |
-| CloudWatch Metrics / alarms | Custom metrics and alarms | Number of alarms |
-| Systems Manager | Standard API usage for Run Command | Usually low at demo scale |
-| Data transfer | Out to internet | Docker pulls, image pushes, app traffic |
+| Resource | Billing model | Notes for this platform |
+|---|---|---|
+| EC2 Development / Production | Per second while **running** | Default instance type is cost-conscious (`t3.small`) |
+| EBS root volumes (gp3, encrypted) | Per GB-month | Continues while instances are stopped |
+| Public IPv4 on instances | Address-related charges may apply when associated | Architecture uses public subnets; no Elastic IP resources are defined in Terraform |
+| VPC, subnets, IGW, route tables, security groups | No direct hourly charge | Egress via IGW may incur data transfer |
+| ECR | Storage + data transfer | Lifecycle expires **untagged** images; tagged images retained |
+| S3 Terraform state | Storage + requests | Versioned; lock files are small |
+| CloudWatch metric alarms | Per alarm | CPU and status-check alarms per environment with compute |
+| CloudWatch log groups | Storage / ingestion if used | Groups exist, but **no CloudWatch Agent / application log shipping** is configured, so ingestion from the app is not expected today |
+| Systems Manager Run Command | API usage | Typically low at this scale |
 
-**Not in Version 1 (no charge from this project):** NAT Gateway, ALB, RDS, Lambda (unless added later), EKS control plane.
+**Not provisioned (no charge from this project):** NAT Gateway, Application Load Balancer, RDS, ECS/EKS control plane, VPC endpoints.
 
 ---
 
-## Resources that can be reduced when idle
+## Idle strategies
 
-| Resource | Idle strategy | Production note |
-|----------|---------------|-----------------|
-| Development EC2 | **Stop** instance on schedule (nights/weekends) or manual stop after demos | N/A |
-| Production EC2 | Do not stop for availability unless maintenance window | Use maintenance process |
-| ECR images | Lifecycle policy: keep last N images or delete untagged | Retain prod-approved digests per policy |
-| CloudWatch Logs | Short retention in dev (e.g. 7–14 days); longer in prod per compliance | Adjust in Terraform Phase 1 |
-| Elastic IPs | Release if instance terminated and EIP not reused | Avoid orphaned EIPs |
+| Resource | Safe idle action | Caution |
+|---|---|---|
+| Development EC2 | Stop the instance when not demoing | EBS still bills; public IP may change on start |
+| Production EC2 | Prefer leave running for availability; stop only for planned maintenance | Same EBS note |
+| ECR | Rely on untagged-image lifecycle expiry | Do not delete tagged digests still needed for promotion/rollback demos |
+| CloudWatch log groups | Short retention already (default 7 days) | No agent shipping today |
+| Terraform state bucket | Keep | Do not delete as “cleanup”; it holds authoritative state |
 
-Stopping a dev EC2 instance **halts compute charges** for that instance; **EBS storage still bills**.
+**Do not** treat `terraform destroy` as a daily cost-saving step. Destroy is for sandbox teardown or project end, after reviewing dependencies (Production remote-state reads Development outputs).
 
 ---
 
-## Development vs production cost posture
+## Development vs production posture
 
 | Area | Development | Production |
-|------|-------------|------------|
-| Instance size | Smaller (e.g. burstable) | Sized for workload + headroom |
-| Uptime | Intermittent acceptable | Continuous |
-| Log retention | Shorter | Longer |
-| ECR retention | Aggressive prune | Conservative prune |
-| Approvals | Auto deploy | Manual approval for deploy and infra apply |
+|---|---|---|
+| Instance size | Cost-conscious | Same module defaults today (`t3.small`) |
+| Uptime | Intermittent stop acceptable | Continuous preferred |
+| Deploy path | Automatic on `main` | Manual digest-verified promotion |
+| Log retention | 7 days (default) | 7 days (default) |
 
 ---
 
-## Infrastructure cleanup strategy
+## Cleanup levels (non-routine)
 
-### Levels of teardown
+Destroying Terraform-managed resources is **not** routine idle cleanup. Use pause (stop Development EC2) for day-to-day cost control. The sequence below applies only when deliberately retiring the platform.
+
+### Constraints that drive teardown order
+
+| Fact | Implication |
+|---|---|
+| Production state reads shared outputs from Development remote state | Destroy **Production** before **Development** |
+| The shared ECR repository is owned by the Development root | Image cleanup must happen **while the repository still exists** |
+| ECR `force_delete` is `false` | Destroying Development fails (or is blocked) if the repository still contains images |
+| Lifecycle policy retains **tagged** images | Tagged images are not auto-expired; operators must remove unneeded images deliberately |
+| Bootstrap state is stored **in** the S3 backend bucket it created | Migrate bootstrap state off that bucket **before** deleting the bucket |
+
+### Final platform retirement sequence
 
 ```mermaid
 flowchart TD
-  L0[Level 0: Stop dev EC2] --> L1[Level 1: Destroy dev Terraform workspace]
-  L1 --> L2[Level 2: Destroy all env workspaces]
-  L2 --> L3[Level 3: Remove state bucket and ECR repos]
-  L3 --> L4[Level 4: Account cleanup / OIDC provider removal]
+  L0["Level 0: Stop Development EC2 if only pausing"] --> L1["1. Destroy Production Terraform root"]
+  L1 --> L2["2. Remove unneeded ECR images\nwhile the repository still exists"]
+  L2 --> L3["3. Destroy Development Terraform root\nshared networking ECR OIDC"]
+  L3 --> L4["4. Migrate bootstrap state\noff the S3 backend bucket"]
+  L4 --> L5["5. Remove object versions and delete markers\nthen delete the S3 state bucket"]
 ```
 
-| Level | Action | State / data | When to use |
-|-------|--------|--------------|-------------|
-| **0 — Pause** | Stop dev EC2; keep ECR and state | Preserved | End of workday, cost saving |
-| **1 — Dev teardown** | `terraform destroy` dev workspace only | Prod untouched | Refresh dev sandbox |
-| **2 — Full env teardown** | Destroy dev + prod workspaces | State keys empty or removed | End of pilot project |
-| **3 — Shared resources** | Delete ECR repos (after images exported if needed), empty S3 state bucket | Irreversible without backup | Account decommission |
-| **4 — Account hygiene** | Remove OIDC provider, CI roles, CloudWatch log groups | Full reset | Leave no platform footprint |
+| Step | Action | Why |
+|---|---|---|
+| **0 — Pause (optional)** | Stop Development EC2 | Day-to-day idle savings; not full teardown |
+| **1 — Production root** | Destroy the Production Terraform root first | Production depends on Development remote-state outputs; removing Development first would strand Production state |
+| **2 — ECR images** | Remove images that are no longer needed **while the ECR repository still exists**. Preserve required tags/digests until they are no longer needed | The repository is managed by Development with `force_delete = false`, and tagged images are retained by lifecycle policy. Images must be cleared **before** Development destroy or repository deletion will fail |
+| **3 — Development root** | Destroy the Development Terraform root (shared networking, ECR, GitHub OIDC role, and Development resources) | Only after Production is gone and unneeded images have been removed |
+| **4 — Bootstrap state migration** | Migrate the bootstrap root’s own state from its S3 backend to a **local backend** or another **independent** backend | Bootstrap state lives inside the same S3 bucket. Deleting the bucket while that backend still points at it can strand or corrupt bootstrap state management |
+| **5 — State bucket removal** | Only after **all** Terraform backends have been migrated or retired: securely remove S3 object versions and delete markers, then delete the bucket | Final hygiene; never delete the bucket to “clear” a lock or as casual cleanup |
 
-Always run destroy from the **infrastructure pipeline** or approved operator workstation with the **infra OIDC role**, never from application pipelines.
+Always operate Terraform from an **approved workstation** with reviewed plans. Application pipelines must **not** destroy infrastructure (they have no Terraform state permissions).
 
-### Order of destruction (recommended)
+Do **not** treat the steps above as a checklist for routine cost saving, and do not script destructive commands into day-to-day operations.
 
-1. Confirm no production dependency; export image digests if required.
-2. Destroy **production** workspace first if removing all environments (avoid dev-only orphans referencing prod-only IAM).
-3. Destroy **development** workspace.
-4. Remove ECR repositories after images are no longer needed.
-5. Empty and delete S3 state bucket **only** after confirming no Terraform backend still references it.
-6. Release unassociated Elastic IPs and verify no ENIs remain.
+### Application-level cleanup before instance destroy
 
-### Application-level cleanup
-
-- Remove containers on EC2 via SSM script (stop/remove Docker containers) before instance destroy.
-- Clear local Docker images on instance optional; instance termination removes ephemeral disk unless on dedicated volume.
+- Prefer draining containers via the SSM deploy path or an intentional SSM shell session before destroying compute.
+- Instance termination removes instance store; root EBS is deleted on termination as configured (`delete_on_termination = true`).
 
 ---
 
 ## Preventing cost surprises
 
 | Risk | Mitigation |
-|------|------------|
-| Forgotten dev instance running | Tags (`Owner`, `Environment`, `AutoStop`); optional EventBridge + Lambda stop schedule in future |
-| Orphaned EIPs | Terraform `destroy` + post-destroy audit script |
-| ECR storage growth | Lifecycle policy: expire untagged images after N days |
-| CloudWatch log growth | Retention days set in Terraform; avoid debug flood in prod |
-| Failed applies leaving partial resources | Terraform state tracks partial creates; re-plan and destroy stuck resources |
+|---|---|
+| Forgotten Development instance running | Stop when idle; tag resources with `Project` / `Environment` / `ManagedBy` |
+| ECR storage growth | Untagged lifecycle policy already in place |
+| Assuming stopped instance is free | Remember EBS (and any address charges) continue |
+| Accidental shared-resource destroy | Destroy Production first; clear unneeded ECR images before Development destroy (`force_delete = false`); migrate bootstrap state before deleting the state bucket |
+| Stale state locks | Resolve lock files deliberately; do not delete the state bucket to “clear” a lock |
 
 ---
 
-## Monitoring cost (optional extensions)
-
-Not required for Version 1 implementation but recommended for operations:
+## Optional operational extensions (not required)
 
 | Tool | Use |
-|------|-----|
-| AWS Cost Explorer | Filter by tag `Project=multi-env-aws-delivery-platform` |
+|---|---|
+| AWS Cost Explorer | Filter by `Project=multi-env-aws-delivery-platform` tags |
 | AWS Budgets | Alert on monthly threshold |
-| Instance tags | Mandatory for chargeback |
-
-Tagging strategy should be defined in Phase 1 Terraform modules (`Environment`, `Project`, `ManagedBy=terraform`).
+| Scheduled Development stop/start | Future automation; not implemented |
 
 ---
 
-## GitHub Actions cost note
+## Checklist before a long idle period
 
-GitHub Actions minutes are billed per organization plan; self-hosted runners are out of scope for Version 1. Infrastructure and application pipelines are separate to avoid unnecessary duplicate job minutes.
-
----
-
-## Summary checklist before long idle periods
-
-- [ ] Stop development EC2 (or destroy dev workspace if not needed for weeks).
-- [ ] Verify no open PR plans holding state locks (resolve stale S3 lock files per runbook).
-- [ ] Confirm ECR lifecycle rules are active.
-- [ ] Confirm CloudWatch log retention is set in dev.
-- [ ] Document last known good image digest for demo app.
+- [ ] Stop Development EC2 if demos are paused (accept EBS still bills).
+- [ ] Confirm no abandoned Terraform operations hold lock files unexpectedly.
+- [ ] Confirm ECR lifecycle rules remain active for untagged images.
+- [ ] Record the last known-good image tag/digest used for demos.
+- [ ] Do **not** destroy shared networking/ECR/state as routine idle cleanup.
 
 ---
 

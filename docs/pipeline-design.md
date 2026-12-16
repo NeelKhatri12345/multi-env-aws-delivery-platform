@@ -1,225 +1,143 @@
 # Pipeline Design — Infrastructure and Application Delivery
 
-## Purpose
+As-built description of how infrastructure changes and application releases are delivered for the Multi-Environment AWS Delivery Platform.
 
-This document defines **two independent GitHub Actions pipelines**: one for **AWS infrastructure** (Repository 1 only) and one for **application delivery** (application repository plus reusable workflows from Repository 1). Each pipeline has distinct triggers, stages, and AWS interactions so that infrastructure operations are not executed during application builds and vice versa.
-
----
-
-## Design principles
-
-| Principle | Implementation |
-|-----------|----------------|
-| Separation of concerns | Infra workflow runs only in `multi-env-aws-delivery-platform`; app workflow runs in app repos |
-| Least privilege | Distinct OIDC IAM roles for Terraform vs ECR/SSM |
-| Shift-left security | Checkov on IaC; Gitleaks on source; Trivy on images |
-| Promotion safety | Production deploy uses the same image **digest** verified in development |
-| Human gates | PR review + plan for infra; environment protection for production apply and prod deploy |
+Related documents: [architecture.md](./architecture.md) · [iam-design.md](./iam-design.md)
 
 ---
 
-## Pipeline comparison
+## Summary
 
-| Attribute | Infrastructure pipeline | Application pipeline |
-|-----------|-------------------------|----------------------|
-| **Repository** | `multi-env-aws-delivery-platform` | `platform-demo-fastapi-app` (and future apps) |
-| **Trigger** | PR and push to default branch on `terraform/**`, workflows, IAM-related paths | PR and push on application code; reusable workflow on merge to deploy branches |
-| **OIDC role** | Infra Terraform role | App delivery role |
-| **Primary AWS APIs** | S3 (state), EC2, VPC, IAM, ECR (repo creation), SSM (optional setup) | ECR (push), SSM (Run Command / document), STS |
-| **Does not run** | Docker build, Trivy, Gitleaks, app unit tests | `terraform apply`, Checkov on platform Terraform |
+| Pipeline | Where it lives | Status |
+|---|---|---|
+| Infrastructure (Terraform) | This repository (`.github/workflows/`) | **Not implemented** — four empty placeholder workflow files |
+| Application (build, test, publish, deploy) | [`platform-demo`](https://github.com/NeelKhatri12345/platform-demo) | **Implemented** — self-contained workflows |
+
+There is **no** reusable `workflow_call` deploy workflow hosted in this repository. Application workflows do not call into this repo.
+
+Gitleaks, Trivy, and Checkov are **not** wired into any active workflow. Automated Terraform drift detection is **not** implemented.
 
 ---
 
-## Infrastructure pipeline
+## Design principles (as practiced)
 
-### Responsibilities
+| Principle | As built |
+|---|---|
+| Separation of concerns | Infrastructure Terraform is operated from this repository (currently manually). Application CI/CD runs only in `platform-demo`. |
+| Least privilege | One GitHub Actions IAM role for `platform-demo`, with scoped ECR push and environment-scoped `ssm:SendCommand` policies. Separate EC2 instance profiles for Development and Production. |
+| Promotion safety | Production promotion is manual and verifies an operator-supplied expected ECR digest against the actual digest for the image tag. |
+| No long-lived AWS keys | Application workflows authenticate with GitHub OIDC → `AssumeRoleWithWebIdentity`. |
 
-- Enforce Terraform formatting and validation.
-- Scan IaC with **Checkov** before merge.
-- Produce **Terraform plan** artifacts on pull requests for human review.
-- Apply approved changes after merge; require **additional approval** for production-impacting applies when configured.
+---
 
-### Triggers (planned)
+## Infrastructure pipeline (this repository)
 
-| Event | Behavior |
-|-------|----------|
-| Pull request | `fmt`, `validate`, Checkov, `plan` (dev and/or prod workspaces depending on changed paths) |
-| Push to default branch | `apply` for development; production apply only via protected environment or manual workflow_dispatch with approvers |
-| workflow_dispatch | Optional planned apply or drift check |
+### Status
 
-Path filters should limit runs to Terraform, workflow definitions that affect infra, and IAM/OIDC templates—not application-only script changes unless they affect deployed infrastructure.
+| Workflow file | Content |
+|---|---|
+| `.github/workflows/terraform-plan.yml` | Empty placeholder (0 bytes) |
+| `.github/workflows/terraform-apply.yml` | Empty placeholder (0 bytes) |
+| `.github/workflows/terraform-drift.yml` | Empty placeholder (0 bytes) |
+| `.github/workflows/reusable-deploy-ec2.yml` | Empty placeholder (0 bytes) |
 
-### Stage breakdown
+Terraform plan/apply for bootstrap, Development, and Production roots is performed by an **operator workstation**, not by GitHub Actions in this repository.
 
-| Stage | Tool / action | AWS interaction |
-|-------|---------------|-----------------|
-| 1. Format | `terraform fmt -check` | None |
-| 2. Validate | `terraform validate` | None |
-| 3. Security scan | Checkov | None (reads Terraform locally) |
-| 4. Plan (PR) | `terraform plan` | **Read** S3 state; **read** current AWS resources for refresh |
-| 5. Review | GitHub PR review | None |
-| 6. Apply (merge) | `terraform apply` | **Write** AWS resources; **write** S3 state |
-| 7. Production approval | GitHub `environment: production` (or equivalent) | Gates apply to production workspace |
+### Intended future behavior (not implemented)
 
-### Infrastructure pipeline diagram
+When implemented, infrastructure CI would typically cover `terraform fmt` / `validate` / `plan` on pull requests and gated `apply` for Development/Production, plus optional drift detection. That remains a [future enhancement](./architecture.md#10-future-enhancements).
+
+---
+
+## Application pipeline (`platform-demo`)
+
+### Workflows
+
+| Workflow | Trigger | Purpose |
+|---|---|---|
+| `ci.yml` | Push / PR to `main` | Python tests, Docker build, Docker smoke test; on push to `main` only: OIDC → ECR publish → automatic Development SSM deploy |
+| `promote-prod.yml` | Manual `workflow_dispatch` | Validate tag + expected digest; verify against ECR; deploy Production via SSM only on match |
+| `aws-oidc-test.yml` | Manual `workflow_dispatch` | Connectivity check that OIDC can assume the GitHub Actions role |
+| `build-rollback-test-image.yml` | Manual `workflow_dispatch` | Builds/pushes a disposable unhealthy image used to exercise Development rollback |
+
+### CI and Development deploy (`ci.yml`)
 
 ```mermaid
 flowchart TD
-  START([PR or push to platform repo]) --> PATH{Infra paths changed?}
-  PATH -->|No| SKIP([Skip infra pipeline])
-  PATH -->|Yes| FMT[Terraform fmt check]
-  FMT --> VAL[terraform validate]
-  VAL --> CK[Checkov scan]
-  CK --> CKF{Checkov pass?}
-  CKF -->|No| FAIL1([Fail — block merge])
-  CKF -->|Yes| PLAN[terraform plan]
-  PLAN --> ART[Upload plan artifact]
-  ART --> PRREV{Pull request?}
-  PRREV -->|Yes| HUMAN[Reviewer inspects plan]
-  HUMAN --> MERGE{Merged?}
-  PRREV -->|No| MERGE
-  MERGE -->|No| WAIT([Wait])
-  MERGE -->|Yes| ENV{Target environment}
-  ENV -->|Development| APPLY_DEV[terraform apply dev]
-  ENV -->|Production| APPR[Production approval]
-  APPR --> APPLY_PROD[terraform apply prod]
-  APPLY_DEV --> DONE([Complete])
-  APPLY_PROD --> DONE
+  A["Push or PR to main"] --> B["Python tests pytest"]
+  B --> C["Docker build"]
+  C --> D["Docker smoke test /health"]
+  D -->|pull request| E["Stop — no publish or deploy"]
+  D -->|push to main| F["OIDC AssumeRoleWithWebIdentity"]
+  F --> G["Push image to ECR\ntag = full commit SHA"]
+  G --> H["SSM SendCommand\nDevelopment deploy document"]
+  H --> I["Poll GetCommandInvocation\nuntil Success or failure"]
 ```
 
-### AWS interactions (infrastructure)
+Key behaviors:
 
-| Service | Plan | Apply |
-|---------|------|-------|
-| S3 | Get/List state object; read lock file | Put state; manage lock file |
-| EC2, VPC, IAM, ECR (repo resources) | Describe APIs for refresh | Create/Update/Delete per Terraform |
-| CloudWatch | Optional describe for alarms/logs resources | Create/update alarms/log groups if defined in Terraform |
-| SSM | Optional describe | Create/update associations/documents if defined in Terraform |
+- Images are tagged with the **full 40-character Git commit SHA**.
+- Development deployment is **automatic** after a successful publish on `main`.
+- Deployment uses `aws ssm send-command` against the Development SSM document; the workflow polls the invocation result.
+- Health verification for the container is performed **inside** the SSM document (loopback `http://127.0.0.1:8000/health`), not by opening inbound security-group rules to the internet.
 
-The infrastructure role **must not** need ECR `BatchCheckLayerAvailability` for application image pushes unless Terraform manages repositories and policies only.
+### Production promotion (`promote-prod.yml`)
 
----
-
-## Application pipeline
-
-### Responsibilities
-
-- Build and test the application in the **application repository**.
-- Scan source for secrets (**Gitleaks**).
-- Build Docker image and scan with **Trivy**.
-- Authenticate via **OIDC** and push to **ECR**.
-- Deploy to **development** EC2 via **SSM**, run **health checks**.
-- Promote **same digest** to **production** after approval.
-
-### Triggers (planned)
-
-| Event | Behavior |
-|-------|----------|
-| Pull request | Unit tests, Gitleaks; optional non-deploy build |
-| Push to default branch | Full pipeline through dev deploy and health check |
-| workflow_dispatch / manual | Redeploy specific digest or rollback (inputs) |
-
-The thin workflow in the app repo uses `workflow_call` to the reusable workflow hosted in Repository 1, passing inputs such as `environment`, `image_tag`, and `platform_config_path`.
-
-### Stage breakdown
-
-| Stage | Location | Tool / action | AWS interaction |
-|-------|----------|---------------|-----------------|
-| 1. Source checkout | App repo | `actions/checkout` | None |
-| 2. Application testing | App repo | pytest / app test runner | None |
-| 3. Gitleaks | App repo | Gitleaks action | None |
-| 4. Docker image creation | App repo | `docker build` | None |
-| 5. Trivy image scanning | App repo | Trivy | None (local scan); optional ECR scan policy later |
-| 6. AWS OIDC authentication | Reusable workflow | `aws-actions/configure-aws-credentials` | STS AssumeRoleWithWebIdentity |
-| 7. ECR image publishing | Reusable workflow | `docker push` | ECR PutImage |
-| 8. Automated dev deployment | Reusable workflow | SSM Run Command / custom document | SSM, EC2 (target instance) |
-| 9. Application health checks | Reusable workflow | Script via SSM or HTTP from runner to instance | SSM / optional HTTP to app port |
-| 10. Production promotion | Reusable workflow | Approval gate + redeploy same digest | SSM on prod EC2 |
-| 11. Production approval | GitHub environment | Required reviewers | None |
-
-### Application pipeline diagram
+Production is **not** an automatic stage of `ci.yml`.
 
 ```mermaid
 flowchart TD
-  START([Push / PR in app repo]) --> TEST[Unit tests]
-  TEST --> TESTF{Tests pass?}
-  TESTF -->|No| FAIL([Fail])
-  TESTF -->|Yes| GL[Gitleaks]
-  GL --> GLF{Secrets found?}
-  GLF -->|Yes| FAIL
-  GLF -->|No| PR{Pull request only?}
-  PR -->|Yes| OK([Success — no deploy])
-  PR -->|No| BUILD[Docker build]
-  BUILD --> TRV[Trivy scan]
-  TRV --> TRVF{Critical vulns policy}
-  TRVF -->|Block| FAIL
-  TRVF -->|Pass| OIDC[OIDC assume app role]
-  OIDC --> PUSH[Push image to ECR]
-  PUSH --> DIG[Record image digest]
-  DIG --> SSM_DEV[SSM deploy — development EC2]
-  SSM_DEV --> HC[Health check]
-  HC --> HCF{Healthy?}
-  HCF -->|No| FAIL
-  HCF -->|Yes| PROD_G[Production approval]
-  PROD_G --> SSM_PROD[SSM deploy — production EC2 same digest]
-  SSM_PROD --> HC2[Health check prod]
-  HC2 --> DONE([Complete])
+  A["Manual workflow_dispatch\nimage_tag + expected_digest"] --> B["Validate input formats"]
+  B --> C["OIDC AssumeRoleWithWebIdentity"]
+  C --> D["ECR BatchGetImage\nactual digest for tag"]
+  D --> E{"actual == expected?"}
+  E -->|no| F["Fail — no deploy"]
+  E -->|yes| G["SSM SendCommand\nProduction deploy document"]
+  G --> H["Poll GetCommandInvocation"]
 ```
 
-### AWS interactions (application)
+The workflow verifies the **operator-provided expected digest** against the **actual ECR digest** for the supplied tag. It supports promoting the same artifact validated in Development, but does **not** independently inspect Development deployment history.
 
-| Service | Operation | Notes |
-|---------|-----------|-------|
-| STS | AssumeRoleWithWebIdentity | GitHub OIDC |
-| ECR | GetAuthorizationToken, BatchCheckLayerAvailability, PutImage | Push only to allowed repositories |
-| SSM | SendCommand, GetCommandInvocation, optional GetParameter | Deployment and logs |
-| EC2 | DescribeInstances (optional) | Resolve instance IDs by tags if not passed as inputs |
-| CloudWatch Logs | Via SSM output or agent | Operational visibility |
+### Security scanning
 
-The application role **must not** have `s3:PutObject` on Terraform state keys or broad `iam:*` permissions.
-
----
-
-## Workflow artifacts and contracts
-
-| Artifact | Producer | Consumer |
-|----------|----------|----------|
-| Terraform plan file | Infrastructure pipeline | PR reviewers |
-| Container image digest | Application pipeline | Dev deploy, prod promotion, rollback |
-| Checkov report | Infrastructure pipeline | PR comments / SARIF |
-| Trivy report | Application pipeline | PR comments / SARIF |
-| Platform config file | Application repo | Reusable workflow (ports, container name, health URL) |
-
-Reusable workflow **inputs/outputs** (to be implemented in Phase 1) should be documented in Repository 1 implementation docs; Phase 0 fixes the semantic contract: digest-based promotion and environment-scoped deploy targets.
+| Tool | In active workflows? |
+|---|---|
+| Gitleaks | No |
+| Trivy | No |
+| Checkov | No |
+| ECR scan on push | Yes (repository setting; not a GitHub Actions step) |
 
 ---
 
-## Failure handling
+## Deployment runtime contract (SSM)
 
-| Failure | Pipeline | Expected behavior |
-|---------|----------|-------------------|
-| Checkov critical | Infrastructure | Block merge |
-| Terraform plan drift on PR | Infrastructure | Block merge until addressed or acknowledged per policy |
-| Gitleaks finding | Application | Block merge |
-| Trivy policy violation | Application | Block merge or deploy per severity policy |
-| Health check failed after dev deploy | Application | Fail workflow; do not offer prod promotion |
-| SSM command failed | Application | Surface stderr in workflow logs; optional automatic rollback to previous digest |
+Live deployment logic is in Terraform-managed SSM Command documents (`meadp-deploy-platform-demo` and `meadp-deploy-platform-demo-prod`), not in `scripts/deployment/*.sh` (those files are empty placeholders).
 
----
+Both documents:
 
-## What each repository hosts
+1. Pull the image before replacing the running container.
+2. Start the new container bound to `127.0.0.1:8000:8000`.
+3. Poll the local health endpoint.
+4. Restore the previous container on failure; remove the previous container only after the new one is healthy.
 
-| Workflow type | `multi-env-aws-delivery-platform` | `platform-demo-fastapi-app` |
-|---------------|-----------------------------------|-----------------------------|
-| Infrastructure CI/CD | Yes | No |
-| Reusable `workflow_call` for deploy | Yes (callable) | No |
-| Caller workflow | No | Yes |
-| Checkov | Yes | No |
-| Gitleaks / Trivy / app tests | No | Yes |
+Rollback was deliberately tested in **Development** only. Production rollback has **not** been tested.
 
 ---
 
-## Related documents
+## Repository hosting matrix
 
-- [Architecture overview](./architecture.md)
-- [IAM design](./iam-design.md)
+| Concern | `multi-env-aws-delivery-platform` | `platform-demo` |
+|---|---|---|
+| Terraform modules and env roots | Yes | No |
+| SSM deploy documents | Yes | No |
+| Active application CI/CD | No | Yes |
+| Reusable deploy workflow for apps | No (placeholder only) | N/A — self-contained |
+| Infrastructure Terraform CI | No (placeholders) | No |
+
+---
+
+## Future enhancements
+
+- Implement Terraform plan/apply workflows and optional drift detection in this repository.
+- Add Gitleaks, Trivy, and/or Checkov to active pipelines if desired.
+- Optionally extract a reusable deploy workflow once infrastructure CI exists.

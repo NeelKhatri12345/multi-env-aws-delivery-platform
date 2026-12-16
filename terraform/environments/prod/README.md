@@ -1,44 +1,59 @@
 # Production environment (Terraform root)
 
-Separate state at `env/prod/terraform.tfstate`. Shared VPC, production subnet (index 1), and ECR are read from the **development** remote state—nothing duplicated here.
+State key: `env/prod/terraform.tfstate` (S3 backend with native lock files).
 
-**Production compute is enabled (`enable_compute = true`)** following the Phase 8A readiness review and Phase 8B monitoring/SSM deployment preparation.
+Shared VPC, Production public subnet (Development subnet index `1`), shared ECR, and the GitHub Actions role name are read from the **Development** remote state. This root does not duplicate those resources.
+
+**Production compute is enabled** (`enable_compute = true` by default).
 
 ## Managed in this root
 
 | Resource | Status |
-|----------|--------|
-| Production EC2 IAM role and instance profile (`meadp-prod-ec2-ssm`) | **Always created** |
-| Production SSM deployment document (`meadp-deploy-platform-demo-prod`) | **Always created** (independent of compute; it is just an SSM artifact) |
-| Production EC2 + security group | Created when `enable_compute = true` |
-| Production CloudWatch alarms + log group | Created when `enable_compute = true`, in the **same apply** as compute |
-| GitHub Actions production `ssm:SendCommand` policy | Created when `enable_compute = true` (scoped to the real instance ARN) |
+|---|---|
+| Production EC2 IAM role and instance profile | Always created |
+| Production SSM deployment document (`meadp-deploy-platform-demo-prod`) | Always created |
+| Production EC2 + security group | When `enable_compute = true` |
+| Production CloudWatch alarms + log group | When `enable_compute = true` (same apply as compute) |
+| GitHub Actions Production `ssm:SendCommand` policy | When `enable_compute = true` (scoped to Production document + instance) |
 
-## Deployment architecture (Phase 8B)
+## What this root does **not** manage
+
+- Shared VPC / IGW / route tables / ECR / GitHub OIDC role (Development root).
+- Automatic Production deploys (promotion is a **manual** `platform-demo` workflow).
+- Infrastructure Terraform GitHub Actions (not implemented in this repository).
+
+## Deployment path
 
 ```
-GitHub Actions (meadp-github-actions-platform-demo, role reused from dev remote state)
-  └─ ssm:SendCommand → meadp-deploy-platform-demo-prod (this root)
-       targets → production EC2 instance
-            └─ pulls from shared ECR (meadp/platform-demo-fastapi-app)
-            └─ deploys via the same hardened rollback/health-check script as dev
-            └─ binds to 127.0.0.1:8000:8000 only (no inbound security-group rule)
+Manual promote-prod workflow in platform-demo
+  → OIDC assume shared GitHub Actions role
+  → verify operator expected digest vs actual ECR digest
+  → ssm:SendCommand → meadp-deploy-platform-demo-prod
+       → Production EC2 pulls from shared ECR
+       → pull-before-replace, local /health checks, rollback on failure
+       → container binds 127.0.0.1:8000:8000 (no inbound SG rule)
 ```
 
-The production deployment document mirrors the dev implementation: schema 2.2, `ImageTag` restricted to `^[0-9a-f]{40}$`, `timeoutSeconds: '600'`, ECR login via the instance role, pull-before-replace, APP_VERSION=ImageTag, 30×2s health checks, and safe rollback that never deletes a working previous container before the new one is verified healthy.
+The Production document mirrors Development: `ImageTag` must match `^[0-9a-f]{40}$`, ECR login via the instance role, pull-before-replace, and restore of the previous container if health checks fail.
 
-The GitHub Actions role's production `SendCommand` permission is scoped to exactly this document's ARN and the exact production instance ARN. It never references the development instance.
+Production **rollback has not been deliberately tested**; Development has.
 
 ## Before apply
 
-Ensure development state outputs exist (`terraform apply` in `terraform/environments/dev`), including `github_actions_role_name` (used here via remote state, not duplicated).
+1. Development root must already be applied so remote-state outputs exist (VPC, subnet index 1, ECR, `github_actions_role_name`).
+2. Review plan carefully — Production SendCommand permissions attach to the shared GitHub Actions role from Development state.
 
-## What `enable_compute = true` provisions
+## `enable_compute`
 
-A normal `terraform apply` (no CLI override) provisions together:
+With the default `true`, apply provisions Production EC2 (egress-only SG), CloudWatch alarms/log group, and the Production-scoped SendCommand policy together.
 
-- The production EC2 instance and security group (no inbound rules).
-- Production CloudWatch alarms (CPU, status check) and application log group.
-- The production-scoped GitHub Actions `ssm:SendCommand` policy.
+To skip compute creation without editing code: `-var="enable_compute=false"`.
 
-To temporarily pause compute creation without changing code, pass `-var="enable_compute=false"`.
+## Usage
+
+```powershell
+terraform init
+terraform validate
+terraform plan
+# apply only after reviewing the plan
+```

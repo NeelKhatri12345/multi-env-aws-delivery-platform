@@ -1,12 +1,20 @@
 # ECR module
 
-Creates one **shared** Amazon ECR repository for container images promoted by digest across development and production.
+Creates one **shared** Amazon ECR repository for application images promoted by tag/digest across Development and Production.
 
-Defaults: **IMMUTABLE** tags, scan on push, **AES256** encryption, lifecycle rule expiring **untagged** images after 30 days (tagged images retained).
+## Defaults
+
+| Setting | Default |
+|---|---|
+| Tag mutability | `IMMUTABLE` |
+| Scan on push | Enabled |
+| Encryption | AES256 |
+| Lifecycle | Expire **untagged** images after 30 days; tagged images retained |
+| Force delete | `false` |
 
 ## Inputs
 
-`repository_name`, optional mutability/scan settings, `tags`.
+`repository_name`, optional mutability/scan/lifecycle settings, `tags`.
 
 ## Outputs
 

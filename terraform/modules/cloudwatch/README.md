@@ -1,9 +1,22 @@
 # CloudWatch module
 
-EC2 **standard** metric alarms (CPU, status check) and an application **log group** placeholder.
+EC2 **standard** metric alarms and a reserved application **log group**.
 
-- `treat_missing_data = notBreaching` suits stopped dev instances.
+| Resource | Behavior |
+|---|---|
+| CPU alarm | `CPUUtilization` average above threshold (default 80%), 2 × 300s |
+| Status-check alarm | `StatusCheckFailed` ≥ 1, 2 × 300s |
+| Missing data | `treat_missing_data = notBreaching` (suitable when an instance is stopped) |
+| Log group | Created with configurable retention (default 7 days) |
+
+## Explicit non-goals
+
 - No SNS actions, dashboards, or custom metrics.
-- Log group retention defaults to **7 days**; shipping logs requires CloudWatch Agent (later).
+- **No CloudWatch Agent** and **no application log shipping** — the log group is a destination placeholder only.
+- Do not document EC2 → CloudWatch log ingestion as implemented.
 
-Reuse in production when a production EC2 instance exists (`module.compute` with `enable_compute = true`).
+Reuse from Development unconditionally and from Production when compute exists (`enable_compute = true`).
+
+## Note
+
+The empty `modules/monitoring/` directory is an unused leftover placeholder. This `cloudwatch` module is the active monitoring module.
